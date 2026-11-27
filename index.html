@@ -36,7 +36,7 @@ if [ "$arch" != "riscv64" ]; then
 fi
 
 missing=()
-for cmd in curl tar unzip sudo jq patchelf whiptail sha256sum; do
+for cmd in curl tar unzip sudo jq patchelf whiptail sha256sum openssl; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
 done
 
@@ -87,71 +87,52 @@ check_url() {
   fi
 }
 
-GITHUB_ARTIFACTS_JSON="[]"
+CDN="https://cdn.felix86.com"
+GITHUB_REPO_ID=820520126
+NIGHTLY_PUBKEY="-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAm+MY5z6dHoXUd+m7VUKez4j3eZRSd/8W1xy0fdSe8zk=
+-----END PUBLIC KEY-----"
+RELEASE_PUBKEY="-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAyPmX409Bi6QkPYBCG5CKA8z0ODrSdwI/qhMHLX1SlHU=
+-----END PUBLIC KEY-----"
 
-fetch_nightly_artifacts() {
-  local api="https://api.github.com/repos/OFFTKP/felix86/actions/artifacts?name=linux_artifact&per_page=100"
-  local json
-  json=$(curl -sfL --max-time 20 \
-    -H "Accept: application/vnd.github+json" \
-    -H "X-GitHub-Api-Version: 2022-11-28" "$api" 2>/dev/null \
-    | jq -c '[.artifacts[] | select(.workflow_run.head_branch == "master" and .expired == false)] | sort_by(.created_at) | reverse' 2>/dev/null) || json=""
-  if [[ -n "$json" && "$json" != "null" ]]; then
-    GITHUB_ARTIFACTS_JSON="$json"
-  fi
-}
+RELEASES_JSON="[]"
+NIGHTLY_JSON="[]"
+SELECTED_KIND=""
+SELECTED_ENTRY=""
 
-nightly_run_link() {
-  echo "https://nightly.link/OFFTKP/felix86/actions/runs/$1/linux_artifact.zip"
+fetch_build_lists() {
+  RELEASES_JSON=$(curl -fsSL --max-time 20 "$CDN/releases/index.json" 2>/dev/null \
+    | jq -c '[.releases[]] | .[0:5]' 2>/dev/null) || RELEASES_JSON="[]"
+  NIGHTLY_JSON=$(curl -fsSL --max-time 20 "$CDN/nightly/index.json" 2>/dev/null \
+    | jq -c '[.builds[]]' 2>/dev/null) || NIGHTLY_JSON="[]"
 }
 
 select_release_url() {
-  local url_list
-  check_url "https://cdn.felix86.com/releases/meta.txt"
-  url_list=$(curl -s https://cdn.felix86.com/releases/meta.txt)
-
-  if [[ -z "$url_list" ]]; then
-    echo "Failed to fetch the releases list or it's empty."
-    return 1
+  echo "Fetching list of felix86 builds..."
+  fetch_build_lists
+  local release_count nightly_count
+  release_count=$(jq 'length' <<< "$RELEASES_JSON")
+  nightly_count=$(jq 'length' <<< "$NIGHTLY_JSON")
+  if (( release_count == 0 && nightly_count == 0 )); then
+    die "Could not fetch the list of felix86 builds from $CDN"
   fi
-
-  local total_lines
-  total_lines=$(echo "$url_list" | wc -l)
-  if (( total_lines > 5 )); then
-    echo "Failed to parse https://cdn.felix86.com/releases/meta.txt"
-    return 1
-  fi
-
-  local entries=()
-  while IFS= read -r line && [[ ${#entries[@]} -lt 5 ]]; do
-    entries+=("$line")
-  done <<< "$url_list"
-
-  if [[ ${#entries[@]} -eq 0 ]]; then
-    echo "No valid entries found."
-    return 1
-  fi
-
-  echo "Fetching list of artifacts from GitHub..."
-  fetch_nightly_artifacts
-  local nightly_count
-  nightly_count=$(echo "$GITHUB_ARTIFACTS_JSON" | jq 'length')
 
   local menu_items=()
-  for i in "${!entries[@]}"; do
-    local version="${entries[$i]%% *}"
+  local i=0 version
+  while IFS= read -r version; do
     local desc=""
-    if [[ $i -eq 0 ]]; then
+    if (( i == 0 )); then
       desc="  (Recommended)"
     fi
-    local num=$((i+1))
-    menu_items+=("${num})" "felix86 $version$desc")
-  done
+    i=$((i+1))
+    menu_items+=("${i})" "felix86 $version$desc")
+  done < <(jq -r '.[].version' <<< "$RELEASES_JSON")
 
-  local latest_index=$(( ${#entries[@]} + 1 ))
+  local latest_index=$(( release_count + 1 ))
   menu_items+=("${latest_index})" "Nightly version  (Unstable)")
 
-  local choose_nightly_index=$(( ${#entries[@]} + 2 ))
+  local choose_nightly_index=$(( release_count + 2 ))
   menu_items+=("${choose_nightly_index})" "Choose specific build")
 
   local choice
@@ -166,46 +147,164 @@ select_release_url() {
   if (( choice == latest_index )); then
     ver="latest"
     if (( nightly_count == 0 )); then
-      die "Could not fetch list of artifacts from GitHub"
+      die "Could not fetch the list of nightly builds"
     fi
-    local run_id
-    run_id=$(echo "$GITHUB_ARTIFACTS_JSON" | jq -r '.[0].workflow_run.id')
-    if [[ -z "$run_id" || "$run_id" == "null" ]]; then
-      die "Failed to get latest nightly build"
-    fi
-    FELIX86_LINK=$(nightly_run_link "$run_id")
+    SELECTED_KIND="nightly"
+    SELECTED_ENTRY=$(jq -c '.[0]' <<< "$NIGHTLY_JSON")
   elif (( choice == choose_nightly_index )); then
     if (( nightly_count == 0 )); then
-      die "Could not fetch the list of nightly builds from GitHub"
+      die "Could not fetch the list of nightly builds"
     fi
 
-    local artifact_menu=()
+    local build_menu=()
     local sha date
     while IFS=$'\t' read -r sha date; do
-      local num=$(( ${#artifact_menu[@]} / 2 + 1 ))
-      artifact_menu+=("${num})" "commit $sha  ($date)")
-    done < <(echo "$GITHUB_ARTIFACTS_JSON" | jq -r '.[] | "\(.workflow_run.head_sha[0:7])\t\(.created_at | strptime("%Y-%m-%dT%H:%M:%SZ") | strftime("%Y-%m-%d %H:%M"))"')
+      local num=$(( ${#build_menu[@]} / 2 + 1 ))
+      build_menu+=("${num})" "commit $sha  ($date)")
+    done < <(jq -r '.[] | "\(.commit[0:7])\t\(.date | strptime("%Y-%m-%dT%H:%M:%SZ") | strftime("%Y-%m-%d %H:%M"))"' <<< "$NIGHTLY_JSON")
 
-    local artifact_menu_height=$((nightly_count > 10 ? 10 : nightly_count))
+    local build_menu_height=$((nightly_count > 10 ? 10 : nightly_count))
     local selection
     selection=$(whiptail --title "felix86 Installer" \
       --menu "Choose a specific nightly build:" \
-      20 60 $artifact_menu_height \
-      "${artifact_menu[@]}" \
+      20 60 $build_menu_height \
+      "${build_menu[@]}" \
       3>&1 1>&2 2>&3) || exit 1
     selection="${selection%)}"
 
     ver="nightly"
-    local run_id
-    run_id=$(echo "$GITHUB_ARTIFACTS_JSON" | jq -r ".[$((selection-1))].workflow_run.id")
-    if [[ -z "$run_id" || "$run_id" == "null" ]]; then
-      die "Failed to get run id for latest build"
-    fi
-    FELIX86_LINK=$(nightly_run_link "$run_id")
+    SELECTED_KIND="nightly"
+    SELECTED_ENTRY=$(jq -c ".[$((selection-1))]" <<< "$NIGHTLY_JSON")
   else
-    ver=${entries[$((choice-1))]}
-    selected="https://github.com/OFFTKP/felix86/releases/download/$ver/felix86.$ver.zip"
-    FELIX86_LINK="${selected#* }"
+    SELECTED_KIND="release"
+    SELECTED_ENTRY=$(jq -c ".[$((choice-1))]" <<< "$RELEASES_JSON")
+    ver=$(jq -r '.version' <<< "$SELECTED_ENTRY")
+  fi
+
+  local path prefix
+  path=$(jq -r '.path // empty' <<< "$SELECTED_ENTRY")
+  if [[ -z "$path" ]]; then
+    die "Failed to get the selected build from the build list"
+  fi
+  if [[ "$SELECTED_KIND" == "release" ]]; then
+    prefix="releases"
+  else
+    prefix="nightly"
+  fi
+  FELIX86_LINK="$CDN/$prefix/$path"
+}
+
+GITHUB_STATUS=""
+GITHUB_BODY=""
+
+github_api() {
+  local out
+  out=$(curl -sS --max-time 20 -w '\n%{http_code}' \
+    -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28" \
+    "https://api.github.com/repositories/$GITHUB_REPO_ID/$1" 2>/dev/null) || true
+  GITHUB_STATUS="${out##*$'\n'}"
+  GITHUB_BODY="${out%$'\n'*}"
+  if [[ -z "$GITHUB_STATUS" ]]; then
+    GITHUB_STATUS="000"
+  fi
+}
+
+github_unverified() {
+  echo "Warning: could not cross-check the download with GitHub ($1). The signature is valid, continuing."
+}
+
+verify_run() {
+  local run_id="$1" branch="$2" sha256="$3" artifact_required="$4"
+  github_api "actions/runs/$run_id"
+  case "$GITHUB_STATUS" in
+    200) ;;
+    404) die "GitHub has no record of felix86 build run $run_id" ;;
+    *) github_unverified "HTTP $GITHUB_STATUS"; return 0 ;;
+  esac
+  if ! jq -e --arg branch "$branch" --argjson id "$GITHUB_REPO_ID" \
+      '.event == "push" and .head_branch == $branch and .path == ".github/workflows/build.yml"
+       and .repository.id == $id and .head_repository.id == $id' <<< "$GITHUB_BODY" >/dev/null; then
+    die "GitHub run $run_id is not a $branch build of felix86"
+  fi
+  local commit date
+  commit=$(jq -r '.head_sha' <<< "$GITHUB_BODY")
+  date=$(jq -r '.created_at' <<< "$GITHUB_BODY")
+
+  github_api "actions/runs/$run_id/artifacts"
+  case "$GITHUB_STATUS" in
+    200) ;;
+    *) github_unverified "HTTP $GITHUB_STATUS"; return 0 ;;
+  esac
+  local artifact
+  artifact=$(jq -c '[.artifacts[] | select(.name == "linux_artifact" and .expired == false)][0] // empty' <<< "$GITHUB_BODY")
+  if [[ -z "$artifact" ]]; then
+    if [[ "$artifact_required" == "1" ]]; then
+      die "The build artifact of GitHub run $run_id no longer exists"
+    fi
+    echo "Built from commit $commit on $date (GitHub run $run_id, artifact expired)"
+    return 0
+  fi
+  if [[ "$(jq -r '.digest' <<< "$artifact")" != "sha256:$sha256" ]]; then
+    die "The download does not match the build GitHub made in run $run_id"
+  fi
+  echo "Verified with GitHub: built from commit $commit on $date (run $run_id)"
+}
+
+verify_build() {
+  local zip="$1" sig="$2"
+  local expected sha256
+  expected=$(jq -r '.sha256' <<< "$SELECTED_ENTRY")
+  sha256=$(file_sha256 "$zip")
+  if [[ "$sha256" != "$expected" ]]; then
+    die "Checksum mismatch for the downloaded build (expected $expected, got $sha256)"
+  fi
+
+  local pubkey keyfile
+  if [[ "$SELECTED_KIND" == "release" ]]; then
+    pubkey="$RELEASE_PUBKEY"
+  else
+    pubkey="$NIGHTLY_PUBKEY"
+  fi
+  keyfile=$(mktemp)
+  printf '%s\n' "$pubkey" > "$keyfile"
+  if ! openssl pkeyutl -verify -rawin -pubin -inkey "$keyfile" -in "$zip" -sigfile "$sig" >/dev/null 2>&1; then
+    rm -f "$keyfile"
+    die "Signature verification failed for the downloaded build"
+  fi
+  rm -f "$keyfile"
+  echo "Signature is valid"
+
+  local run_id
+  run_id=$(jq -r '.run_id // empty' <<< "$SELECTED_ENTRY")
+  if [[ "$SELECTED_KIND" == "release" ]]; then
+    local version asset_digest release_matched=0
+    version=$(jq -r '.version' <<< "$SELECTED_ENTRY")
+    github_api "releases/tags/$version"
+    case "$GITHUB_STATUS" in
+      200)
+        asset_digest=$(jq -r --arg name "felix86.$version.zip" '.assets[] | select(.name == $name) | .digest // empty' <<< "$GITHUB_BODY")
+        if [[ -n "$asset_digest" ]]; then
+          if [[ "$asset_digest" != "sha256:$sha256" ]]; then
+            die "The download does not match the felix86 $version release on GitHub"
+          fi
+          echo "Matches the felix86 $version release on GitHub"
+          release_matched=1
+        fi
+        ;;
+      404) ;;
+      *) github_unverified "HTTP $GITHUB_STATUS"; return 0 ;;
+    esac
+    if [[ -n "$run_id" ]]; then
+      verify_run "$run_id" "$version" "$sha256" "$(( release_matched == 1 ? 0 : 1 ))"
+    elif [[ "$release_matched" != "1" ]]; then
+      die "GitHub has no release or build of felix86 $version matching the download"
+    fi
+  else
+    if [[ -z "$run_id" ]]; then
+      die "The selected nightly build has no GitHub run id"
+    fi
+    verify_run "$run_id" "master" "$sha256" 1
   fi
 }
 
@@ -214,8 +313,10 @@ select_release_url
 echo "Downloading felix86 from $FELIX86_LINK ..."
 mkdir -p /tmp/felix86_artifact
 curl -fL --progress-bar "$FELIX86_LINK" -o /tmp/felix86_artifact/archive.zip
+curl -fsSL "$FELIX86_LINK.sig" -o /tmp/felix86_artifact/archive.zip.sig
+verify_build /tmp/felix86_artifact/archive.zip /tmp/felix86_artifact/archive.zip.sig
 unzip -oq -d /tmp/felix86_artifact /tmp/felix86_artifact/archive.zip
-rm /tmp/felix86_artifact/archive.zip
+rm /tmp/felix86_artifact/archive.zip /tmp/felix86_artifact/archive.zip.sig
 echo "Moving felix86 executable to $FILE, requesting permission..."
 sudo mkdir -p "$INSTALLATION_DIR"
 sudo mkdir -p "$INSTALLATION_DIR/bin"
