@@ -103,7 +103,7 @@ SELECTED_ENTRY=""
 
 fetch_build_lists() {
   RELEASES_JSON=$(curl -fsSL --max-time 20 "$CDN/releases/index.json" 2>/dev/null \
-    | jq -c '[.releases[]] | .[0:5]' 2>/dev/null) || RELEASES_JSON="[]"
+    | jq -c '[.releases[]] | .[0:3]' 2>/dev/null) || RELEASES_JSON="[]"
   NIGHTLY_JSON=$(curl -fsSL --max-time 20 "$CDN/nightly/index.json" 2>/dev/null \
     | jq -c '[.builds[]]' 2>/dev/null) || NIGHTLY_JSON="[]"
 }
@@ -445,21 +445,13 @@ sudo chown 0:0 "$FILE"
 sudo chmod +x "$FILE"
 sudo chown -R 0:0 "$INSTALLATION_DIR/lib"
 echo "Successfully installed felix86 at $FILE and libraries at $INSTALLATION_DIR/lib"
-if felix86_version_gte "26.08"; then
-  sudo felix86 --set-config general.thunks_path=$INSTALLATION_DIR/lib
-else
-  felix86 --set-thunks $INSTALLATION_DIR/lib
-fi
+sudo felix86 --set-config general.thunks_path=$INSTALLATION_DIR/lib
 
 rmdir /tmp/felix86_artifact/lib/x86_64-linux-gnu
 rmdir /tmp/felix86_artifact/lib
 rmdir /tmp/felix86_artifact
 
-if felix86_version_gte "26.08"; then
-  current_rootfs=$(felix86 --get-config general.rootfs_path)
-else
-  current_rootfs=$(felix86 -g)
-fi
+current_rootfs=$(felix86 --get-config general.rootfs_path)
 INSTALL_ROOTFS=1
 if [[ -n "$current_rootfs" && -d "$current_rootfs" ]]; then
   INSTALL_ROOTFS=0
@@ -472,11 +464,7 @@ if [[ "$INSTALL_ROOTFS" == "1" ]]; then
   bash <(curl -fsSL https://install.felix86.com/rootfs.sh)
 fi
 
-if felix86_version_gte "26.08"; then
-  NEW_ROOTFS=$(felix86 --get-config general.rootfs_path)
-else
-  NEW_ROOTFS=$(felix86 -g)
-fi
+NEW_ROOTFS=$(felix86 --get-config general.rootfs_path)
 
 # Finally register felix86 in binfmt_misc
 sudo --preserve-env=HOME felix86 --binfmt-misc
@@ -506,6 +494,33 @@ if felix86_version_gte "26.11"; then
 else
   mkdir -p "$USER_PROFILES_DIR"
   curl -fsSL "$PROFILES_URL" -o "$USER_PROFILES_DIR/00-installation-profiles.toml"
+fi
+
+NAMED_PROFILES_ARCHIVE_URL="https://github.com/felix86-emu/install/archive/refs/heads/main.tar.gz"
+NAMED_PROFILES_DIR="$HOME/.config/felix86/profiles"
+if [ "$(id -u)" -eq 0 ]; then
+  echo "Running as root, not installing profiles in $NAMED_PROFILES_DIR"
+elif ! mkdir -p "$NAMED_PROFILES_DIR"; then
+  echo "Could not create $NAMED_PROFILES_DIR, not installing the profiles"
+else
+  NAMED_PROFILES_TMP=$(mktemp -d /tmp/felix86_profiles.XXXXXX)
+  if curl -fsSL "$NAMED_PROFILES_ARCHIVE_URL" -o "$NAMED_PROFILES_TMP/archive.tar.gz" \
+      && tar -xzf "$NAMED_PROFILES_TMP/archive.tar.gz" -C "$NAMED_PROFILES_TMP"; then
+    for profile_source in "$NAMED_PROFILES_TMP"/*/profiles/*.toml; do
+      if [ ! -f "$profile_source" ] || [ -L "$profile_source" ]; then
+        continue
+      fi
+      profile_file="$NAMED_PROFILES_DIR/$(basename "$profile_source")"
+      if install -m 644 "$profile_source" "$profile_file"; then
+        echo "Installed profile $profile_file"
+      else
+        echo "Could not install profile $profile_file, skipping it"
+      fi
+    done
+  else
+    echo "Could not download the profiles, not installing them"
+  fi
+  rm -rf "$NAMED_PROFILES_TMP"
 fi
 
 if [ "$IS_UPDATE" -eq 1 ]; then
