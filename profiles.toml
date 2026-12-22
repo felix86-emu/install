@@ -137,3 +137,6 @@ Performance.unsafe_flags = false
 
 ["idTechLauncher.exe"]
 Performance.always_tso = true
+
+["upc.exe"]
+Performance.protect_pages = false
