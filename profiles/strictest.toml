@@ -5,6 +5,7 @@
 
 [Performance]
 always_tso = true
+only_store_tso = false
 unsafe_flags = false
 unsafe_math = false
 reduced_precision = 0
