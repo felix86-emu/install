@@ -5,7 +5,7 @@
     "distro": "ubuntu",
     "version": "26.04",
     "recommended": true,
-    "sha256": "b20ea92c7bed2c3cc87e4326a6804db6c17563828ede866783ec06bf5e02f8de"
+    "sha256": "53c8870cb327e377869b21ca547ccd52edec21872526b6e73c3b4aff73710a2e"
   },
   "Ubuntu 24.04": {
     "url": "https://cdn.felix86.com/rootfs/Ubuntu-24.04.tar.gz",
