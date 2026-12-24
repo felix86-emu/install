@@ -140,3 +140,6 @@ Performance.always_tso = true
 
 ["upc.exe"]
 Performance.protect_pages = false
+
+["msedgewebview2.exe"]
+Performance.always_tso = true
